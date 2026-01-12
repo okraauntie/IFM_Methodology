@@ -1,0 +1,1831 @@
+# -*- coding: utf-8 -*-
+# Dapu evergreen broadleaf plantation – baseline vs project (harvest) refactor (compact chunk 1)
+
+import math
+import numpy as np
+import matplotlib.pyplot as plt
+
+plt.rcParams["font.sans-serif"] = [
+    "Arial Unicode MS",   # macOS (best)
+]
+
+# ============================================================
+# Chunk 1: GLOBAL PARAMETERS (constants, species tables, layers)
+# ============================================================
+CO2_FACTOR   = 44.0 / 12.0
+TAU_DEADWOOD = 30.0
+AGE_OFFSET   = 0.7944406412
+
+SPECIES_PARAMS = {
+    "木荷":  dict(RTREE=0.258, DTREE=0.598, BEF=1.894, CF=0.497),
+    "枫香":  dict(RTREE=0.398, DTREE=0.598, BEF=1.765, CF=0.497),
+    "香樟":  dict(RTREE=0.275, DTREE=0.460, BEF=1.412, CF=0.492),
+    "黎蒴":  dict(RTREE=0.261, DTREE=0.598, BEF=1.355, CF=0.497),
+    "山杜英": dict(RTREE=0.261, DTREE=0.598, BEF=1.674, CF=0.497),
+    "红锥":  dict(RTREE=0.261, DTREE=0.598, BEF=1.674, CF=0.497),
+}
+SPECIES = list(SPECIES_PARAMS)
+
+SPECIES_CHAPMAN_DBH = {
+    "木荷":  dict(A_dbh=48.5, k=0.07358, m=2.5),
+    "枫香":  dict(A_dbh=44.0, k=0.08490, m=2.5),
+    "香樟":  dict(A_dbh=67.5, k=0.05518, m=2.5),
+    "黎蒴":  dict(A_dbh=52.0, k=0.06132, m=2.5),
+    "山杜英": dict(A_dbh=41.5, k=0.09197, m=2.5),
+    "红锥":  dict(A_dbh=51.5, k=0.06492, m=2.5),
+}
+
+SPECIES_WEIBULL_PARAMS = {
+    "木荷":  dict(lam=70.3, c=2.5),
+    "枫香":  dict(lam=62.0, c=2.5),
+    "香樟":  dict(lam=95.1, c=2.5),
+    "黎蒴":  dict(lam=90.0, c=2.5),
+    "山杜英": dict(lam=57.9, c=2.5),
+    "红锥":  dict(lam=78.5, c=2.5),
+}
+
+PROJECT_LAYERS = [
+    dict(id="PJ-1", planting_year=2012, area_mu=18701.7,
+         densities={"木荷":27,"枫香":26,"香樟":9,"黎蒴":9,"山杜英":9,"红锥":9}),
+    dict(id="PJ-2", planting_year=2012, area_mu=9048.3,
+         densities={"木荷":17,"枫香":17,"香樟":5,"黎蒴":5,"山杜英":5,"红锥":5}),
+    dict(id="PJ-3", planting_year=2013, area_mu=16372.8,
+         densities={"木荷":27,"枫香":26,"香樟":9,"黎蒴":9,"山杜英":9,"红锥":9}),
+    dict(id="PJ-4", planting_year=2013, area_mu=11377.2,
+         densities={"木荷":17,"枫香":17,"香樟":5,"黎蒴":5,"山杜英":5,"红锥":5}),
+    dict(id="PJ-5", planting_year=2014, area_mu=16807.5,
+         densities={"木荷":27,"枫香":26,"香樟":9,"黎蒴":9,"山杜英":9,"红锥":9}),
+    dict(id="PJ-6", planting_year=2014, area_mu=10942.5,
+         densities={"木荷":17,"枫香":17,"香樟":5,"黎蒴":5,"山杜英":5,"红锥":5}),
+    dict(id="PJ-7", planting_year=2015, area_mu=10286.4,
+         densities={"木荷":27,"黎蒴":27,"枫香":18,"山杜英":17}),
+    dict(id="PJ-8", planting_year=2015, area_mu=17463.6,
+         densities={"木荷":16,"黎蒴":16,"枫香":11,"山杜英":11}),
+]
+TOTAL_AREA_MU = sum(l["area_mu"] for l in PROJECT_LAYERS)
+TOTAL_AREA_HA = TOTAL_AREA_MU / 15.0
+
+# ------------------------------------------------------------
+# SHARED HELPERS: age, growth, volume, biomass -> CO2
+# ------------------------------------------------------------
+
+def effective_age(year, planting_year):
+    return (year - planting_year + 1) + AGE_OFFSET
+
+def chapman_richards_dbh(species, age):
+    if age <= 0:
+        return 0.0
+    p = SPECIES_CHAPMAN_DBH[species]
+    return p["A_dbh"] * (1.0 - math.exp(-p["k"] * age)) ** p["m"]
+
+# ---- compact height models ----
+# Each entry: (model_name, params, x_source) where x_source in {"dbh","age"}
+HEIGHT_MODELS = {
+    "木荷":  ("inv_linear", dict(a=0.03892, b=0.3917), "dbh"),
+    "枫香":  ("logistic",   dict(a=25.0,   b=7.098,  k=0.1173), "dbh"),
+    "香樟":  ("logistic",   dict(a=16.429, b=12.6749,k=0.1906), "age"),
+    "黎蒴":  ("asym",       dict(H=23.0,   k=0.045), "age"),
+    "山杜英": ("logistic",  dict(a=11.258, b=10.677, k=0.2614), "age"),
+    "红锥":  ("power_asym", dict(H=24.0,   k=0.050,  m=1.20), "age"),
+}
+
+def _height(model, x, p):
+    if model == "inv_linear":
+        dbh = max(x, 0.1)
+        return 1.0 / (p["a"] + p["b"] / dbh)
+    if model == "logistic":
+        return p["a"] / (1.0 + p["b"] * math.exp(-p["k"] * x))
+    if model == "asym":
+        a = max(0.0, x)
+        return p["H"] * (1.0 - math.exp(-p["k"] * a))
+    if model == "power_asym":
+        a = max(0.0, x)
+        return p["H"] * (1.0 - math.exp(-p["k"] * a)) ** p["m"]
+    raise ValueError(f"Unknown height model: {model}")
+
+def dbh_height(species, age):
+    dbh = chapman_richards_dbh(species, age)
+    model, params, xsrc = HEIGHT_MODELS[species]
+    x = (max(dbh, 0.1) if xsrc == "dbh" else max(float(age), 0.0))
+    h = _height(model, x, params)
+    return dbh, max(h, 0.1)
+
+GROWTH_FUNCS = {sp: (lambda a, sp=sp: dbh_height(sp, a)) for sp in SPECIES}
+
+def volume_single_tree(species, dbh_cm, h_m):
+    if dbh_cm <= 0 or h_m <= 0:
+        return 0.0
+    # species-specific exponent only for 黎蒴
+    if species == "黎蒴":
+        return 6.29692e-5 * (dbh_cm ** 1.81296) * (h_m ** 1.01545)
+    return 6.01228e-5 * (dbh_cm ** 1.87550) * (h_m ** 0.98496)
+
+def per_tree_biomass(species, dbh_cm, h_m):
+    if dbh_cm <= 0 or h_m <= 0:
+        return 0.0, 0.0
+    V = volume_single_tree(species, dbh_cm, h_m)
+    p = SPECIES_PARAMS[species]
+    agb = V * p["DTREE"] * p["BEF"]
+    return agb, agb * p["RTREE"]
+
+def biomass_to_CO2(species, agb, bgb):
+    cf = SPECIES_PARAMS[species]["CF"]
+    agcC, bgcC = agb * cf, bgb * cf
+    return agcC * CO2_FACTOR, bgcC * CO2_FACTOR, (agcC + bgcC) * CO2_FACTOR
+
+# ------------------------------------------------------------
+# SOC accumulation (CCER Appendix C) — stratum-accurate by PJ-i
+# ΔSOC_t = Σ_i [ δSOC(type_i, t_i) * 44/12 * A_i ]   (baseline ΔSOC = 0)
+# ------------------------------------------------------------
+
+# CCER Appendix C Table C.1: δSOC (tC/ha/yr), piecewise by t since afforestation
+CCER_TABLE_C1_DELTA_SOC = {
+    "EB": [  # 常绿阔叶
+        ((1, 5),   -0.40),
+        ((6, 20),  +0.20),
+        ((21, 40), +0.70),
+        ((41, 10**9), 0.0),
+    ],
+    "DB": [  # 落叶阔叶
+        ((1, 5),   -0.40),
+        ((6, 20),  +0.15),
+        ((21, 40), +0.40),
+        ((41, 10**9), 0.0),
+    ],
+}
+
+def ccer_delta_soc_rate_tC_ha_yr(forest_type, t_since_aff):
+    """
+    δSOC from Appendix C Table C.1 (tC/ha/yr).
+    forest_type: "EB" (常绿阔叶) or "DB" (落叶阔叶)
+    t_since_aff: integer year since afforestation (t>=1)
+    """
+    t = int(t_since_aff)
+    if t <= 0:
+        return 0.0
+    rows = CCER_TABLE_C1_DELTA_SOC.get(forest_type)
+    if rows is None:
+        raise ValueError(f"Unknown forest_type={forest_type}, expected 'EB' or 'DB'")
+    for (lo, hi), v in rows:
+        if lo <= t <= hi:
+            return float(v)
+    return 0.0
+
+
+# Stratum (PJ-i) forest-type classification
+def stratum_forest_type_from_design(layer):
+    """
+    Stratum-accurate classification using planting design (densities).
+    Rule:
+      - If deciduous share (枫香) >= 0.5 -> "DB"
+      - else -> "EB"
+    This avoids inventing sub-areas inside each PJ stratum.
+    """
+    dens = layer.get("densities", {})
+    total = sum(max(0.0, float(v)) for v in dens.values())
+    if total <= 0:
+        return "EB"
+    db = max(0.0, float(dens.get("枫香", 0.0)))
+    db_share = db / total
+    return "DB" if db_share >= 0.50 else "EB"
+
+
+# Appendix C annual ΔSOC for the project, summed over PJ strata
+def delta_soc_CO2_year_ccer_strata(y):
+    """
+    Project ΔSOC in year y (tCO2/yr), computed as Σ strata:
+      δSOC(type_i, t_i) * 44/12 * A_i
+    where:
+      t_i = y - planting_year_i + 1
+      A_i = area_ha_i
+    Baseline ΔSOC is defined as 0 (handle baseline outside).
+    """
+    y = int(y)
+    total_CO2 = 0.0
+
+    for layer in PROJECT_LAYERS:
+        py = int(layer["planting_year"])
+        t = y - py + 1
+        if t <= 0:
+            continue
+
+        A_ha = float(layer["area_mu"]) / 15.0
+        if A_ha <= 0:
+            continue
+
+        ftype = stratum_forest_type_from_design(layer)
+        delta_tC_ha_yr = ccer_delta_soc_rate_tC_ha_yr(ftype, t)
+
+        total_CO2 += delta_tC_ha_yr * CO2_FACTOR * A_ha
+
+    return total_CO2
+
+
+def soc_time_series_ccer_strata(years):
+    """
+    Returns:
+      - delta_soc_CO2_per_yr: annual Appendix-C SOC change (tCO2/yr)
+      - soc_CO2_pool: cumulative SOC change (tCO2) since first modeled year
+    """
+    years = np.array(list(years), dtype=int)
+    n = len(years)
+    delta = np.zeros(n, dtype=float)
+    pool  = np.zeros(n, dtype=float)
+
+    cum = 0.0
+    for i, y in enumerate(years):
+        d = delta_soc_CO2_year_ccer_strata(int(y))
+        delta[i] = d
+        cum += d
+        pool[i] = cum
+
+    return {"years": years, "delta_soc_CO2_per_yr": delta, "soc_CO2_pool": pool}
+
+# ============================================================
+# Chunk 2: Baseline Scenario (RD-feedback, no harvest)
+# ============================================================
+
+SDI_DREF_CM = 25.4
+SDI_B = 1.605
+THIN_RD_THRESHOLD = 0.35
+
+SPECIES_SDI_MAX = {
+    "木荷":1200.0, "枫香":1100.0, "香樟":900.0,
+    "黎蒴":1000.0, "山杜英":1100.0, "红锥":1000.0,
+}
+
+# RD -> hazard amplification (only when RD exceeds threshold)
+THIN_HAZARD_ALPHA, THIN_HAZARD_GAMMA, THIN_HAZARD_MAX = 2.0, 2.0, 6.0
+
+def reineke_sdi(N_ha, dq_cm, dref_cm=SDI_DREF_CM, b=SDI_B):
+    return 0.0 if (N_ha <= 0 or dq_cm <= 0) else N_ha * (dq_cm / dref_cm) ** b
+
+def layer_area_ha(layer):
+    return float(layer["area_mu"]) / 15.0
+
+def stand_SDI_max_weighted(layer, N_state):
+    """
+    Weighted SDImax using current species shares (by N_ha).
+    """
+    A_ha = layer_area_ha(layer)
+    wsum = vsum = 0.0
+    for sp in layer["densities"].keys():
+        N = float(N_state.get((layer["id"], sp), 0.0))
+        if N <= 0 or A_ha <= 0:
+            continue
+        N_ha = N / A_ha
+        wsum += N_ha
+        vsum += N_ha * SPECIES_SDI_MAX[sp]
+    return vsum / max(1e-9, wsum)
+
+
+def stand_dq_cm_current(layer, planting_year, year, N_state):
+    """
+    Quadratic mean diameter Dq using current N weights.
+    """
+    A_ha = layer_area_ha(layer)
+    if A_ha <= 0:
+        return 0.0
+
+    age_eff = effective_age(int(year), int(planting_year))
+    if age_eff <= 0:
+        return 0.0
+
+    sum_w = 0.0
+    sum_w_dbh2 = 0.0
+
+    for sp in layer["densities"].keys():
+        N = float(N_state.get((layer["id"], sp), 0.0))
+        if N <= 0:
+            continue
+        N_ha = N / A_ha
+
+        dbh_i, _ = GROWTH_FUNCS[sp](age_eff)
+        if dbh_i <= 0:
+            continue
+
+        sum_w += N_ha
+        sum_w_dbh2 += N_ha * (dbh_i ** 2)
+
+    return 0.0 if sum_w <= 0 else math.sqrt(sum_w_dbh2 / sum_w)
+
+def stand_relative_density_rd_current(layer, planting_year, year, N_state):
+    """
+    RD computed from CURRENT N (feedback) and CURRENT Dq.
+    """
+    A_ha = layer_area_ha(layer)
+    if A_ha <= 0:
+        return 0.0
+
+    N_total = 0.0
+    for sp in layer["densities"].keys():
+        N_total += float(N_state.get((layer["id"], sp), 0.0))
+    if N_total <= 0:
+        return 0.0
+
+    N_ha = N_total / A_ha
+    dq = stand_dq_cm_current(layer, planting_year, year, N_state)
+    if dq <= 0:
+        return 0.0
+
+    sdi = reineke_sdi(N_ha, dq)
+    sdi_max = stand_SDI_max_weighted(layer, N_state)
+    rd = sdi / max(1e-9, sdi_max)
+    return max(0.0, min(1.5, rd))
+
+def rd_hazard_multiplier(rd, rd_threshold=THIN_RD_THRESHOLD):
+    """
+    RD-driven only. If RD falls after thinning, multiplier drops automatically.
+    """
+    if rd <= rd_threshold:
+        return 1.0
+    excess = max(0.0, rd - rd_threshold)
+    mult = 1.0 + THIN_HAZARD_ALPHA * (excess ** THIN_HAZARD_GAMMA)
+    return max(1.0, min(THIN_HAZARD_MAX, mult))
+
+def weibull_annual_survival(species, physical_age, hazard_mult=1.0):
+    """
+    Annual survival from age-1 -> age for a Weibull S(t)=exp(-(t/lam)^c),
+    with hazard scaled by hazard_mult (RD pressure).
+    """
+    if physical_age <= 0:
+        return 0.0
+    p = SPECIES_WEIBULL_PARAMS[species]
+    lam, c = float(p["lam"]), float(p["c"])
+
+    def H(t):
+        t = max(0.0, float(t))
+        return (t / lam) ** c
+
+    # increment in cumulative hazard for one year
+    dH = max(0.0, H(physical_age) - H(physical_age - 1.0))
+    return math.exp(-hazard_mult * dH)
+
+def init_N_state_from_layers():
+    """
+    Initial stems (absolute count) per layer×species based on dens_mu × area_mu.
+    """
+    N_state = {}
+    for layer in PROJECT_LAYERS:
+        A_mu = float(layer["area_mu"])
+        for sp, dens_mu in layer["densities"].items():
+            N_state[(layer["id"], sp)] = max(0.0, float(dens_mu)) * A_mu
+    return N_state
+
+def compute_live_stocks_from_state(year, N_state):
+    """
+    Live AGC/BGC/Live tCO2 using current N_state and current-year tree size.
+    """
+    year = int(year)
+    agc_total = 0.0
+    bgc_total = 0.0
+
+    for layer in PROJECT_LAYERS:
+        py = int(layer["planting_year"])
+        if year - py + 1 <= 0:
+            continue
+
+        age_eff = effective_age(year, py)
+        if age_eff <= 0:
+            continue
+
+        for sp in layer["densities"].keys():
+            stems = float(N_state.get((layer["id"], sp), 0.0))
+            if stems <= 0:
+                continue
+
+            dbh, h = GROWTH_FUNCS[sp](age_eff)
+            if dbh <= 0 or h <= 0:
+                continue
+
+            agb_s, bgb_s = per_tree_biomass(sp, dbh, h)
+            agc_co2, bgc_co2, _ = biomass_to_CO2(sp, agb_s * stems, bgb_s * stems)
+            agc_total += agc_co2
+            bgc_total += bgc_co2
+
+    return agc_total, bgc_total, agc_total + bgc_total
+
+def step_self_thinning_and_dom_flux_split(year, N_state, frac_cwd=0.90):
+    """
+    Update N_state in-place for one year step.
+    Returns (flux_cwd_CO2, flux_litter_CO2) from mortality (AGC+BGC).
+    """
+    year = int(year)
+    flux_cwd_CO2 = 0.0
+    flux_litter_CO2 = 0.0
+
+    frac_cwd = float(frac_cwd)
+    frac_lit = 1.0 - frac_cwd
+
+    N_prev = dict(N_state)
+
+    for layer in PROJECT_LAYERS:
+        py = int(layer["planting_year"])
+        physical_age = year - py + 1
+        if physical_age <= 0:
+            continue
+
+        age_eff = effective_age(year, py)
+        if age_eff <= 0:
+            continue
+
+        rd = stand_relative_density_rd_current(layer, py, year, N_prev)
+        hazard_mult = rd_hazard_multiplier(rd, THIN_RD_THRESHOLD)
+
+        for sp in layer["densities"].keys():
+            stems_prev = float(N_prev.get((layer["id"], sp), 0.0))
+            if stems_prev <= 0:
+                continue
+
+            s_annual = weibull_annual_survival(sp, physical_age, hazard_mult=hazard_mult)
+            stems_curr = stems_prev * float(s_annual)
+            N_state[(layer["id"], sp)] = stems_curr
+
+            dead_stems = max(0.0, stems_prev - stems_curr)
+            if dead_stems <= 0:
+                continue
+
+            # value dead biomass at current-year tree size; includes AGB + BGB
+            dbh, h = GROWTH_FUNCS[sp](age_eff)
+            if dbh <= 0 or h <= 0:
+                continue
+
+            agb_s, bgb_s = per_tree_biomass(sp, dbh, h)
+            _, _, dead_CO2 = biomass_to_CO2(sp, agb_s * dead_stems, bgb_s * dead_stems)
+
+            flux_cwd_CO2 += frac_cwd * dead_CO2
+            flux_litter_CO2 += frac_lit * dead_CO2
+
+    return flux_cwd_CO2, flux_litter_CO2
+
+def simulate_baseline(years, k_cwd=0.04, k_litter=0.23, frac_cwd=0.90):
+    
+    years = np.array(list(years), dtype=int)
+    n = len(years)
+
+    agc = np.zeros(n)
+    bgc = np.zeros(n)
+    live = np.zeros(n)
+
+    cwd = np.zeros(n)
+    lit = np.zeros(n)
+    dom = np.zeros(n)
+
+    hwp = np.zeros(n)     # none in baseline
+    emit = np.zeros(n)    # none in baseline
+    soc = np.zeros(n)
+
+    N_state = init_N_state_from_layers()
+
+    CWD_pool = 0.0
+    LIT_pool = 0.0
+
+    for i, y in enumerate(years):
+        if i > 0:
+            flux_cwd, flux_lit = step_self_thinning_and_dom_flux_split(y, N_state, frac_cwd=frac_cwd)
+
+            # add new inputs
+            CWD_pool += flux_cwd
+            LIT_pool += flux_lit
+
+            # first-order decay over 1 year
+            CWD_pool *= math.exp(-float(k_cwd))
+            LIT_pool *= math.exp(-float(k_litter))
+
+        agc_i, bgc_i, live_i = compute_live_stocks_from_state(y, N_state)
+        agc[i], bgc[i], live[i] = agc_i, bgc_i, live_i
+
+        cwd[i] = CWD_pool
+        lit[i] = LIT_pool
+        dom[i] = CWD_pool + LIT_pool
+
+    return {
+        "years": years,
+        "agc_CO2": agc,
+        "bgc_CO2": bgc,
+        "live_CO2": live,
+        "cwd_CO2": cwd,
+        "litter_CO2": lit,
+        "dom_CO2": dom,
+        "hwp_CO2": hwp,
+        "emit_pulse_CO2": emit,
+        "meta": {
+            "scenario": "baseline_no_harvest_RD_feedback_DOM_split",
+            "frac_cwd": frac_cwd,
+            "k_cwd_yr": float(k_cwd),
+            "k_litter_yr": float(k_litter),
+        },
+    }
+
+# ============================================================
+# Chunk 3) PROJECT SCENARIO (HARVEST) -- Big multi-decadal harvests 
+# I tried small annual harvests (0.02/yr) but that went terribly
+# ============================================================
+
+def _assert_close(x, y, tol, msg="assert_close failed"):
+    if abs(float(x) - float(y)) > float(tol):
+        raise ValueError(f"{msg}: {x} vs {y} (tol={tol})")
+
+# ------------------------------------------------------------
+# Scenario parameters
+# ------------------------------------------------------------
+HARVEST_YEAR_START, HARVEST_YEAR_END = 2042, 2092
+
+# Scheduled candidate years
+HARVEST_YEARS = {2042, 2052, 2072, 2082}
+HARVEST_DBH_CM = 32.0
+HARVEST_CAP_FRAC = 0.30
+RD_TARGET_POST_HARV = 0.75
+MIN_ELIGIBLE_SHARE = 0.20  # share of live stems that must be DBH-eligible
+
+# Removed AGB allocation (project logic): 60% HWP, 20% emitted, 20% biochar (added pool)
+HWP_FRAC, EMIT_FRAC, BC_FRAC = 0.60, 0.20, 0.20
+_assert_close(HWP_FRAC + EMIT_FRAC + BC_FRAC, 1.0, 1e-9, "Allocation fracs must sum to 1")
+
+STUMP_AGB_RETAIN_FRAC = 0.20
+SOC_ACCUM_FACTOR_POST_HARV = 0.80
+
+# Removed BGB allocation: all removed belowground biomass goes to DOM
+BGB_REMOVED_TO_DOM_FRAC = 1.0
+
+# Half-life and decay constants
+HWP_HALF_LIFE_Y = 30.0
+BC_HALF_LIFE_Y = 200.0
+HWP_DECAY_K = math.log(2.0) / HWP_HALF_LIFE_Y
+BC_DECAY_K = math.log(2.0) / BC_HALF_LIFE_Y
+
+# Replacement parameters
+REPLANT_FACTOR = 1.0 # must be >=1.0
+
+# ------------------------------------------------------------
+# Project cohorts: event-specific transitions + protected legacy
+# ------------------------------------------------------------
+
+# Add the post-harvest base cohorts you referenced
+COHORTS = ["base", "base_post_2042", "base_post_2052", "base_post_2072", "cohort_2042", "cohort_2042_post", "cohort_2052", "cohort_2072", "cohort_2082"]
+
+# Protect base_post_2072 as legacy trees: never harvest
+# The idea is to have a cohort of reference trees to mark the legacy of the forest
+
+PROTECTED_COHORTS = {"base_post_2072"}
+
+# Harvest event rules: which cohort is the harvest SOURCE, what survivors get renamed to,
+# and which new cohort receives replacement stems that year.
+HARVEST_EVENT_RULES = {
+    2042: dict(remove_from="base",           survivors_to="base_post_2042",   add_new="cohort_2042"),
+    2052: dict(remove_from="base_post_2042", survivors_to="base_post_2052",   add_new="cohort_2052"),
+    2072: dict(remove_from="base_post_2052", survivors_to="base_post_2072",   add_new="cohort_2072"),
+    2082: dict(remove_from="cohort_2042",    survivors_to="cohort_2042_post", add_new="cohort_2082"),
+}
+
+def _ns_key(layer_id, sp, cohort):
+    return (layer_id, sp, cohort)
+
+def rename_cohort_inplace(N_state, from_cohort, to_cohort):
+    if from_cohort == to_cohort:
+        return
+    for layer in PROJECT_LAYERS:
+        lid = layer["id"]
+        for sp in layer["densities"].keys():
+            k_from = _ns_key(lid, sp, from_cohort)
+            n = float(N_state.get(k_from, 0.0))
+            if n <= 0:
+                continue
+            k_to = _ns_key(lid, sp, to_cohort)
+            N_state[k_to] = float(N_state.get(k_to, 0.0)) + n
+            N_state[k_from] = 0.0
+
+def apply_harvest_event_cohort_routing(year, N_state, removed_stems_by_layer_species):
+    y = int(year)
+    if y not in HARVEST_EVENT_RULES:
+        return
+
+    rule = HARVEST_EVENT_RULES[y]
+    src = rule["remove_from"]
+    dst = rule["survivors_to"]
+    add = rule["add_new"]
+
+    # 1) Remove stems from the source cohort (skip protected cohorts)
+    if src not in PROTECTED_COHORTS:
+        for layer in PROJECT_LAYERS:
+            lid = layer["id"]
+            for sp in layer["densities"].keys():
+                n_rm = float(removed_stems_by_layer_species.get((lid, sp), 0.0))
+                if n_rm <= 0:
+                    continue
+                k_src = _ns_key(lid, sp, src)
+                n_src = float(N_state.get(k_src, 0.0))
+                # clamp to available stems
+                n_rm = min(n_rm, n_src)
+                N_state[k_src] = n_src - n_rm
+
+                # 2) Add replacement stems into the new cohort
+                k_add = _ns_key(lid, sp, add)
+                N_state[k_add] = float(N_state.get(k_add, 0.0)) + REPLANT_FACTOR * n_rm
+
+    # 3) Rename survivors (base → base_post_2042 → base_post_2052)
+    if src not in PROTECTED_COHORTS:
+        rename_cohort_inplace(N_state, src, dst)
+
+# ------------------------------------------------------------
+# Harvest removal math
+# ------------------------------------------------------------
+
+# Planting year for each cohort name
+COHORT_PLANT_YEAR = {
+    "cohort_2042": 2042,
+    "cohort_2042_post": 2042,
+    "cohort_2052": 2052,
+    "cohort_2072": 2072,
+    "cohort_2082": 2082,
+    # base + base_post_* inherit the original layer planting year (handled per-layer)
+}
+
+def cohort_planting_year(layer, cohort):
+    if cohort in COHORT_PLANT_YEAR:
+        return int(COHORT_PLANT_YEAR[cohort])
+    # base and base_post cohorts are the original trees
+    return int(layer["planting_year"])
+
+def compute_live_stocks_from_state_project(year, N_state):
+    """
+    Live AGC/BGC/Live tCO2 using cohort-aware N_state: (layer_id, sp, cohort).
+    Sums across all cohorts that exist in that year.
+    """
+    year = int(year)
+    agc_total = 0.0
+    bgc_total = 0.0
+
+    for layer in PROJECT_LAYERS:
+        lid = layer["id"]
+
+        for sp in layer["densities"].keys():
+            for cohort in COHORTS:
+                stems = float(N_state.get((lid, sp, cohort), 0.0))
+                if stems <= 0:
+                    continue
+
+                py = cohort_planting_year(layer, cohort)
+                if year - py + 1 <= 0:
+                    continue
+
+                age_eff = effective_age(year, py)
+                dbh, h = GROWTH_FUNCS[sp](age_eff)
+                if dbh <= 0 or h <= 0:
+                    continue
+
+                agb_s, bgb_s = per_tree_biomass(sp, dbh, h)
+                agc_co2, bgc_co2, _ = biomass_to_CO2(sp, agb_s * stems, bgb_s * stems)
+                agc_total += agc_co2
+                bgc_total += bgc_co2
+
+    return agc_total, bgc_total, agc_total + bgc_total
+
+def total_stems_layer_all_cohorts(layer, N_state):
+    lid = layer["id"]
+    tot = 0.0
+    for sp in layer["densities"].keys():
+        for cohort in COHORTS:
+            tot += float(N_state.get((lid, sp, cohort), 0.0))
+    return tot
+
+def stems_by_species_all_cohorts(layer, N_state):
+    """Aggregate N by species across all cohorts: returns dict sp -> stems."""
+    lid = layer["id"]
+    out = {}
+    for sp in layer["densities"].keys():
+        s = 0.0
+        for cohort in COHORTS:
+            s += float(N_state.get((lid, sp, cohort), 0.0))
+        out[sp] = s
+    return out
+
+def stand_SDI_max_weighted_from_species(layer, N_by_sp, A_ha):
+    """Weighted SDImax using current species shares (by N_ha), cohort-agnostic."""
+    wsum = vsum = 0.0
+    for sp, N in N_by_sp.items():
+        if N <= 0 or A_ha <= 0:
+            continue
+        N_ha = N / A_ha
+        wsum += N_ha
+        vsum += N_ha * float(SPECIES_SDI_MAX[sp])
+    return vsum / max(1e-9, wsum)
+
+def stand_dq_cm_from_species(layer, year, N_state):
+    """
+    Quadratic mean diameter using N weights aggregated across cohorts.
+    Uses each cohort’s DBH at that year (so cohorts with smaller trees pull Dq down).
+    """
+    y = int(year)
+    A_ha = layer_area_ha(layer)
+    if A_ha <= 0:
+        return 0.0
+
+    lid = layer["id"]
+    sum_w = 0.0
+    sum_w_dbh2 = 0.0
+
+    for sp in layer["densities"].keys():
+        for cohort in COHORTS:
+            stems = float(N_state.get((lid, sp, cohort), 0.0))
+            if stems <= 0:
+                continue
+
+            py = cohort_planting_year(layer, cohort)
+            if y - py + 1 <= 0:
+                continue
+            age_eff = effective_age(y, py)
+            dbh, _ = GROWTH_FUNCS[sp](age_eff)
+            if dbh <= 0:
+                continue
+
+            N_ha = stems / A_ha
+            sum_w += N_ha
+            sum_w_dbh2 += N_ha * (dbh ** 2)
+
+    return 0.0 if sum_w <= 0 else math.sqrt(sum_w_dbh2 / sum_w)
+
+def stand_relative_density_rd_all_cohorts(layer, year, N_state):
+    """RD computed from TOTAL N (all cohorts) and cohort-aware Dq."""
+    y = int(year)
+    A_ha = layer_area_ha(layer)
+    if A_ha <= 0:
+        return 0.0
+
+    N_total = total_stems_layer_all_cohorts(layer, N_state)
+    if N_total <= 0:
+        return 0.0
+
+    dq = stand_dq_cm_from_species(layer, y, N_state)
+    if dq <= 0:
+        return 0.0
+
+    N_ha = N_total / A_ha
+    sdi = reineke_sdi(N_ha, dq, dref_cm=SDI_DREF_CM, b=SDI_B)
+
+    N_by_sp = stems_by_species_all_cohorts(layer, N_state)
+    sdi_max = stand_SDI_max_weighted_from_species(layer, N_by_sp, A_ha)
+
+    rd = sdi / max(1e-9, sdi_max)
+    return max(0.0, min(1.5, rd))
+
+def compute_dbh_for_cohort(layer, sp, cohort, year):
+    """Convenience: cohort-specific DBH in a given year."""
+    y = int(year)
+    py = cohort_planting_year(layer, cohort)
+    if y - py + 1 <= 0:
+        return 0.0
+    age_eff = effective_age(y, py)
+    dbh, _ = GROWTH_FUNCS[sp](age_eff)
+    return float(dbh)
+
+def harvest_removed_stems_by_layer_species(year, N_state):
+    """
+    Implements rules:
+      1) remove only stems with DBH >= HARVEST_DBH_CM (in the event source cohort)
+      2) cap removals at HARVEST_CAP_FRAC * total stems (all cohorts) per layer
+      3) aim to thin RD down to RD_TARGET_POST_HARV (layer-level, all cohorts)
+      4) require eligible stems share >= MIN_ELIGIBLE_SHARE (eligible in source cohort / total all cohorts)
+      5) replacements handled by routing (1 sapling per harvested stem => add == removed)
+    Returns: dict[(layer_id, sp)] = removed_stems (absolute stems)
+    """
+    y = int(year)
+    if y not in HARVEST_EVENT_RULES:
+        return {}
+
+    src_cohort = HARVEST_EVENT_RULES[y]["remove_from"]
+    # if source cohort is protected, harvest does nothing
+    if src_cohort in PROTECTED_COHORTS:
+        return {}
+
+    removed = {}
+
+    for layer in PROJECT_LAYERS:
+        lid = layer["id"]
+        A_ha = layer_area_ha(layer)
+        if A_ha <= 0:
+            continue
+
+        # Total stems across ALL cohorts (used for cap and eligible-share test)
+        N_total_all = total_stems_layer_all_cohorts(layer, N_state)
+        if N_total_all <= 0:
+            continue
+
+        # Build eligible stem pool in the SOURCE cohort (rule #1)
+        eligible_by_sp = {}
+        eligible_total = 0.0
+        for sp in layer["densities"].keys():
+            stems_src = float(N_state.get((lid, sp, src_cohort), 0.0))
+            if stems_src <= 0:
+                continue
+
+            dbh = compute_dbh_for_cohort(layer, sp, src_cohort, y)
+            if dbh < float(HARVEST_DBH_CM):
+                continue
+
+            eligible_by_sp[sp] = stems_src
+            eligible_total += stems_src
+
+        # Rule #4: require eligible share of ALL stems in layer
+        if eligible_total / max(1e-9, N_total_all) < float(MIN_ELIGIBLE_SHARE):
+            continue
+
+        # Rule #3: compute target total stems needed to hit RD_TARGET_POST_HARV
+        rd_now = stand_relative_density_rd_all_cohorts(layer, y, N_state)
+        if rd_now <= float(RD_TARGET_POST_HARV):
+            continue  # already thin enough; no harvest
+
+        dq = stand_dq_cm_from_species(layer, y, N_state)
+        if dq <= 0:
+            continue
+
+        N_by_sp = stems_by_species_all_cohorts(layer, N_state)
+        sdi_max = stand_SDI_max_weighted_from_species(layer, N_by_sp, A_ha)
+        # From RD = SDI/SDImax and SDI = N_ha*(dq/dref)^b  => N_ha_target = RD_target*SDImax / (dq/dref)^b
+        denom = (dq / float(SDI_DREF_CM)) ** float(SDI_B)
+        N_ha_target = float(RD_TARGET_POST_HARV) * float(sdi_max) / max(1e-12, denom)
+        N_target_all = max(0.0, N_ha_target * A_ha)
+
+        # Desired removals to hit RD target (cohort-agnostic total)
+        N_remove_need = max(0.0, N_total_all - N_target_all)
+
+        # Rule #2: cap removals at 30% of ALL stems in the layer
+        N_remove_cap = float(HARVEST_CAP_FRAC) * N_total_all
+
+        # Also cannot remove more than eligible stems available in the source cohort
+        N_remove = min(N_remove_need, N_remove_cap, eligible_total)
+        if N_remove <= 0:
+            continue
+
+        # Allocate removals across eligible species proportionally to eligible stems (source cohort only)
+        for sp, n_elig in eligible_by_sp.items():
+            take = N_remove * (n_elig / max(1e-9, eligible_total))
+            # clamp to available in source cohort
+            stems_src = float(N_state.get((lid, sp, src_cohort), 0.0))
+            take = min(take, stems_src)
+            if take <= 0:
+                continue
+            removed[(lid, sp)] = removed.get((lid, sp), 0.0) + take
+
+    return removed
+
+# ------------------------------------------------------------
+# Harvest carbon redirection: AGB/BGB -> (DOM, HWP, BC, emit)
+# ------------------------------------------------------------
+
+def _clamp01(x):
+    return max(0.0, min(1.0, float(x)))
+
+def harvest_carbon_redirect_from_removed_stems(year, N_state, removed_stems_by_layer_species, src_cohort,
+                                               frac_cwd=0.90):
+    y = int(year)
+    frac_cwd = _clamp01(frac_cwd)
+    frac_lit = 1.0 - frac_cwd
+
+    dom_in = cwd_in = lit_in = 0.0
+    hwp_in = bc_in = emit_pulse = 0.0
+    removed_agc = removed_bgc = 0.0
+
+    # Volume bookkeeping
+    removed_volume_m3 = 0.0          # total removed stem volume (m3)
+    hwp_volume_m3 = 0.0              # proxy volume allocated to HWP (m3)
+
+    stump_frac = _clamp01(STUMP_AGB_RETAIN_FRAC)
+    alloc_frac = 1.0 - stump_frac
+
+    for layer in PROJECT_LAYERS:
+        lid = layer["id"]
+        py = cohort_planting_year(layer, src_cohort)
+        if y - py + 1 <= 0:
+            continue
+        age_eff = effective_age(y, py)
+
+        for sp in layer["densities"].keys():
+            n_rm = float(removed_stems_by_layer_species.get((lid, sp), 0.0))
+            if n_rm <= 0:
+                continue
+
+            dbh, h = GROWTH_FUNCS[sp](age_eff)
+            if dbh <= 0 or h <= 0:
+                continue
+
+            # per-tree stem volume
+            v_tree = volume_single_tree(sp, dbh, h)
+            vol_m3 = v_tree * n_rm
+            removed_volume_m3 += vol_m3
+
+            # per-tree biomass
+            agb_s, bgb_s = per_tree_biomass(sp, dbh, h)
+            agc_co2, bgc_co2, _ = biomass_to_CO2(sp, agb_s * n_rm, bgb_s * n_rm)
+
+            removed_agc += agc_co2
+            removed_bgc += bgc_co2
+
+            # ----- AGB handling -----
+            agc_stump = stump_frac * agc_co2
+            agc_alloc = alloc_frac * agc_co2
+
+            # allocate allocatable AGB carbon
+            hwp_in     += float(HWP_FRAC)  * agc_alloc
+            emit_pulse += float(EMIT_FRAC) * agc_alloc
+            bc_in      += float(BC_FRAC)   * agc_alloc
+
+            # allocate volume to HWP using the same alloc_frac * HWP_FRAC proxy
+            hwp_volume_m3 += (alloc_frac * float(HWP_FRAC)) * vol_m3
+
+            # stump portion -> DOM
+            dom_from_agb = agc_stump
+            cwd_in += frac_cwd * dom_from_agb
+            lit_in += frac_lit * dom_from_agb
+            dom_in += dom_from_agb
+
+            # ----- BGB handling -----
+            dom_from_bgb = float(BGB_REMOVED_TO_DOM_FRAC) * bgc_co2
+            cwd_in += frac_cwd * dom_from_bgb
+            lit_in += frac_lit * dom_from_bgb
+            dom_in += dom_from_bgb
+
+    return {
+        "dom_in_CO2": dom_in,
+        "cwd_in_CO2": cwd_in,
+        "litter_in_CO2": lit_in,
+        "hwp_in_CO2": hwp_in,
+        "bc_in_CO2": bc_in,
+        "emit_pulse_CO2": emit_pulse,
+        "removed_live_agc_CO2": removed_agc,
+        "removed_live_bgc_CO2": removed_bgc,
+        # NEW:
+        "removed_volume_m3": removed_volume_m3,
+        "hwp_volume_m3": hwp_volume_m3,
+    }
+
+# ------------------------------------------------------------
+# RD-driven mortality (cohort-aware)
+# ------------------------------------------------------------
+
+def init_N_state_project_cohorts():
+    """
+    Project state initialisation:
+      - base cohort starts with original planting densities
+      - all other cohorts start at 0
+    Key: (layer_id, species, cohort) -> stems (absolute count)
+    """
+    N_state = {}
+    for layer in PROJECT_LAYERS:
+        lid = layer["id"]
+        A_mu = float(layer["area_mu"])
+        for sp, dens_mu in layer["densities"].items():
+            N_state[(lid, sp, "base")] = max(0.0, float(dens_mu)) * A_mu
+
+    # optional: prefill all cohort keys for cleanliness
+    for layer in PROJECT_LAYERS:
+        lid = layer["id"]
+        for sp in layer["densities"].keys():
+            for c in COHORTS:
+                N_state.setdefault((lid, sp, c), 0.0)
+
+    return N_state
+
+def project_step_mortality_RD_DOM_split(year, N_state, frac_cwd=0.90):
+    """
+    PROJECT mortality step:
+      - computes stand RD using all cohorts (so harvest immediately reduces RD)
+      - applies RD hazard multiplier to cohort-specific Weibull survival
+      - returns mortality fluxes (tCO2) split to CWD vs litter (AGC+BGC)
+
+    IMPORTANT: This is project-only; baseline uses its own step function.
+    """
+    y = int(year)
+
+    frac_cwd = float(frac_cwd)
+    frac_lit = 1.0 - frac_cwd
+
+    flux_cwd_CO2 = 0.0
+    flux_litter_CO2 = 0.0
+
+    N_prev = dict(N_state)
+
+    for layer in PROJECT_LAYERS:
+        lid = layer["id"]
+
+        rd = stand_relative_density_rd_all_cohorts(layer, y, N_prev)
+        hazard_mult = rd_hazard_multiplier(rd, THIN_RD_THRESHOLD)
+
+        for sp in layer["densities"].keys():
+            for cohort in COHORTS:
+                stems_prev = float(N_prev.get((lid, sp, cohort), 0.0))
+                if stems_prev <= 0:
+                    continue
+
+                py = cohort_planting_year(layer, cohort)
+                physical_age = y - py + 1
+                if physical_age <= 0:
+                    continue
+
+                s_annual = weibull_annual_survival(sp, physical_age, hazard_mult=hazard_mult)
+                stems_curr = stems_prev * float(s_annual)
+                N_state[(lid, sp, cohort)] = stems_curr
+
+                dead_stems = max(0.0, stems_prev - stems_curr)
+                if dead_stems <= 0:
+                    continue
+
+                age_eff = effective_age(y, py)
+                dbh, h = GROWTH_FUNCS[sp](age_eff)
+                if dbh <= 0 or h <= 0:
+                    continue
+
+                agb_s, bgb_s = per_tree_biomass(sp, dbh, h)
+                _, _, dead_CO2 = biomass_to_CO2(sp, agb_s * dead_stems, bgb_s * dead_stems)
+
+                flux_cwd_CO2 += frac_cwd * dead_CO2
+                flux_litter_CO2 += frac_lit * dead_CO2
+
+    return flux_cwd_CO2, flux_litter_CO2
+
+def project_year_step(y, N_state, CWD_pool, LIT_pool, HWP_pool, BC_pool,
+                      frac_cwd=0.90,
+                      k_cwd=0.04, k_litter=0.23):
+    """
+    One project-year step in the correct order:
+      (A) harvest (if scheduled & eligible) -> pools + cohort routing
+      (B) mortality (RD-driven, cohort-aware) -> DOM inputs
+      (C) pool decays (DOM, HWP, BC)
+    Returns updated pools + yearly diagnostics.
+    """
+    y = int(y)
+
+    # (A) Harvest first so RD drops immediately after thinning
+    flows_h = {"emit_pulse_CO2": 0.0}
+    removed_ls = {}
+    if y in HARVEST_YEARS:
+        src = HARVEST_EVENT_RULES[y]["remove_from"]
+        removed_ls = harvest_removed_stems_by_layer_species(y, N_state)
+        if removed_ls:
+            flows_h = harvest_carbon_redirect_from_removed_stems(y, N_state, removed_ls, src_cohort=src, frac_cwd=frac_cwd)
+            CWD_pool += flows_h["cwd_in_CO2"]
+            LIT_pool += flows_h["litter_in_CO2"]
+            HWP_pool += flows_h["hwp_in_CO2"]
+            BC_pool  += flows_h["bc_in_CO2"]
+            apply_harvest_event_cohort_routing(y, N_state, removed_ls)
+
+    # (B) Mortality next (RD computed on post-harvest N_state)
+    flux_cwd_m, flux_lit_m = project_step_mortality_RD_DOM_split(y, N_state, frac_cwd=frac_cwd)
+    CWD_pool += flux_cwd_m
+    LIT_pool += flux_lit_m
+
+    # (C) Decay pools over 1 year
+    CWD_pool *= math.exp(-float(k_cwd))
+    LIT_pool *= math.exp(-float(k_litter))
+    HWP_pool *= math.exp(-float(HWP_DECAY_K))
+    BC_pool  *= math.exp(-float(BC_DECAY_K))
+
+    dom_pool = CWD_pool + LIT_pool
+
+    return CWD_pool, LIT_pool, HWP_pool, BC_pool, dom_pool, flows_h, removed_ls
+
+# ------------------------------------------------------------
+# Project SOC (Appendix C) with schedule-based post-harvest penalty
+# ------------------------------------------------------------
+
+def project_soc_time_series_ccer_schedule_penalty(years, harvest_years=HARVEST_YEARS,
+                                                  penalty_factor=SOC_ACCUM_FACTOR_POST_HARV):
+
+    years = np.array(list(years), dtype=int)
+    delta = np.zeros(len(years), dtype=float)
+    pool  = np.zeros(len(years), dtype=float)
+
+    first_harv = min(int(y) for y in harvest_years) if harvest_years else 10**9
+
+    cum = 0.0
+    for i, y in enumerate(years):
+        d = float(delta_soc_CO2_year_ccer_strata(int(y)))
+        if int(y) >= first_harv:
+            d *= float(penalty_factor)
+        delta[i] = d
+        cum += d
+        pool[i] = cum
+
+    return {"years": years, "delta_soc_CO2_per_yr": delta, "soc_CO2_pool": pool}
+
+# ------------------------------------------------------------
+# Run PROJECT scenario simulation
+# ------------------------------------------------------------
+
+def simulate_project(years,
+                     frac_cwd=0.90,
+                     k_cwd=0.04,
+                     k_litter=0.23):
+
+    years = np.asarray(list(years), dtype=int)
+    n = len(years)
+
+    N_state = init_N_state_project_cohorts()
+    CWD_pool = LIT_pool = HWP_pool = BC_pool = 0.0
+
+    agc  = np.zeros(n, dtype=float)
+    bgc  = np.zeros(n, dtype=float)
+    live = np.zeros(n, dtype=float)
+
+    cwd = np.zeros(n, dtype=float)
+    lit = np.zeros(n, dtype=float)
+    dom = np.zeros(n, dtype=float)
+
+    hwp  = np.zeros(n, dtype=float)
+    bc   = np.zeros(n, dtype=float)
+    emit = np.zeros(n, dtype=float)
+
+    # Harvest outputs for revenue / diagnostics
+    hwp_volume_m3     = np.zeros(n, dtype=float)
+    bc_produced_CO2   = np.zeros(n, dtype=float)  # proxy: bc_in_CO2 as “biochar credits produced”
+    harv_removed_stems = np.zeros(n, dtype=float) # for plotting/harvest-year detection
+
+    for i, y in enumerate(years):
+        (CWD_pool, LIT_pool, HWP_pool, BC_pool,
+         dom_pool, flows_h, removed_ls) = project_year_step(
+            y, N_state,
+            CWD_pool, LIT_pool, HWP_pool, BC_pool,
+            frac_cwd=frac_cwd,
+            k_cwd=k_cwd,
+            k_litter=k_litter
+        )
+
+        # Live stocks after this year's actions
+        agc_i, bgc_i, live_i = compute_live_stocks_from_state_project(y, N_state)
+        agc[i], bgc[i], live[i] = agc_i, bgc_i, live_i
+
+        # Pools after decay
+        cwd[i] = CWD_pool
+        lit[i] = LIT_pool
+        dom[i] = dom_pool
+        hwp[i] = HWP_pool
+        bc[i]  = BC_pool
+
+        # Instant emissions in harvest years (else 0)
+        emit[i] = float(flows_h.get("emit_pulse_CO2", 0.0))
+
+        # Annual “produced” streams (only nonzero in harvest years)
+        hwp_volume_m3[i]   = float(flows_h.get("hwp_volume_m3", 0.0))
+        bc_produced_CO2[i] = float(flows_h.get("bc_in_CO2", 0.0))
+
+        # Harvest diagnostics for plotting: total stems removed this year
+        harv_removed_stems[i] = float(sum(removed_ls.values())) if removed_ls else 0.0
+
+    return {
+        "years": years,
+        "agc_CO2": agc,
+        "bgc_CO2": bgc,
+        "live_CO2": live,
+        "cwd_CO2": cwd,
+        "litter_CO2": lit,
+        "dom_CO2": dom,
+        "hwp_CO2": hwp,
+        "bc_CO2": bc,
+        "emit_pulse_CO2": emit,
+
+        # revenue inputs
+        "hwp_volume_m3": hwp_volume_m3,
+        "bc_produced_CO2": bc_produced_CO2,
+
+        # diagnostics (fixes harvest-year detection in plotting)
+        "harvest_removed_stems": harv_removed_stems,
+
+        "meta": {
+            "scenario": "project_harvest_cohort_RD_DOM_HWP_BC",
+            "frac_cwd": float(frac_cwd),
+            "k_cwd_yr": float(k_cwd),
+            "k_litter_yr": float(k_litter),
+            "hwp_half_life_yr": float(HWP_HALF_LIFE_Y),
+            "bc_half_life_yr": float(BC_HALF_LIFE_Y),
+        },
+    }
+# ============================================================
+# Plot PROJECT trends (2012–2092) — Big harvest scenario (MtCO2)
+# ============================================================
+
+def plot_project_trends_2012_2092(sim_proj, soc_proj,
+                                 year_start=2012, year_end=2092,
+                                 figsize=(10.5, 6.2)):
+    """
+    Plots PROJECT carbon stocks in MtCO₂:
+      - Total stock = Live + DOM + HWP + BC + SOC
+      - Components: Live, DOM, HWP, BC, SOC
+      - Marks actual harvest years (years with >0 harvested stems)
+    """
+
+    yrs = np.asarray(sim_proj["years"], dtype=int)
+    m = (yrs >= int(year_start)) & (yrs <= int(year_end))
+    if not np.any(m):
+        raise ValueError("No years found in the requested range.")
+
+    y = yrs[m]
+
+    # ---- live biomass ----
+    agc = np.asarray(sim_proj.get("agc_CO2", np.zeros_like(yrs)), dtype=float)[m]
+    bgc = np.asarray(sim_proj.get("bgc_CO2", np.zeros_like(yrs)), dtype=float)[m]
+    live = agc + bgc
+
+    # ---- DOM ----
+    if "dom_CO2" in sim_proj and len(sim_proj["dom_CO2"]) == len(yrs):
+        dom = np.asarray(sim_proj["dom_CO2"], dtype=float)[m]
+        dom_label = "DOM"
+    else:
+        cwd = np.asarray(sim_proj.get("cwd_CO2", np.zeros_like(yrs)), dtype=float)[m]
+        lit = np.asarray(sim_proj.get("litter_CO2", np.zeros_like(yrs)), dtype=float)[m]
+        dom = cwd + lit
+        dom_label = "DOM (CWD + Litter)"
+
+    # ---- other pools ----
+    hwp = np.asarray(sim_proj.get("hwp_CO2", np.zeros_like(yrs)), dtype=float)[m]
+    bc  = np.asarray(sim_proj.get("bc_CO2",  np.zeros_like(yrs)), dtype=float)[m]
+
+    # ---- SOC (aligned by year) ----
+    soc_map = dict(zip(
+        np.asarray(soc_proj["years"], dtype=int),
+        np.asarray(soc_proj["soc_CO2_pool"], dtype=float)
+    ))
+    soc = np.array([soc_map.get(int(yy), 0.0) for yy in y], dtype=float)
+
+    total_stock = live + dom + hwp + bc + soc
+
+    # ---- MtCO2 conversion ----
+    scale = 1e6
+    ylab = "MtCO₂"
+
+    # ---- detect TRUE harvest years (by stems removed) ----
+    removed = np.asarray(
+        sim_proj.get("harvest_removed_stems", np.zeros_like(yrs)),
+        dtype=float
+    )[m]
+    harvest_years_actual = [int(yy) for yy, r in zip(y, removed) if r > 0]
+
+    # ---- plotting ----
+    fig, ax = plt.subplots(figsize=figsize)
+
+    ax.plot(y, total_stock / scale, label="Total stock")
+    ax.plot(y, live / scale,        label="Live biomass (AGC+BGC)")
+    ax.plot(y, dom / scale,         label=dom_label)
+    ax.plot(y, hwp / scale,         label="HWP")
+    ax.plot(y, bc / scale,          label="BC")
+    ax.plot(y, soc / scale,         label="SOC")
+
+    # mark harvest years
+    for hy in harvest_years_actual:
+        ax.axvline(hy, color="k", alpha=0.20, linewidth=1)
+
+    ax.set_title(f"Project Scenario Trends ({year_start}–{year_end}) — Big harvests")
+    ax.set_xlabel("Year")
+    ax.set_ylabel(ylab)
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="best")
+
+    fig.tight_layout()
+    return fig, ax, harvest_years_actual
+
+
+# --------------------------------
+# CALLING CELL
+# --------------------------------
+years = np.arange(2012, 2093)
+
+sim_proj = simulate_project(years)
+
+# Project SOC from Appendix C, with penalty after first harvest year (2042)
+soc_proj = project_soc_time_series_ccer_schedule_penalty(
+    years, harvest_years=HARVEST_YEARS, penalty_factor=0.80
+)
+
+fig, ax, harvest_years_actual = plot_project_trends_2012_2092(
+    sim_proj, soc_proj,
+    year_start=2012, year_end=2092
+)
+
+# ============================================================
+# SIMPLE 3-LINE PLOT (2012–2092):
+#   1) Baseline total stock
+#   2) Project total stock
+#   3) Additionality (Project - Baseline)
+# Total stock = Live + DOM + HWP + BC + SOC_pool
+# Baseline SOC = Appendix-C SOC
+# Project SOC  = 0.8 * Baseline SOC delta for years >= 2042
+# ============================================================
+
+# ---------- SOC (simplified) ----------
+def soc_time_series_baseline_ccer(years):
+    years = np.asarray(list(years), dtype=int)
+    delta = np.zeros(len(years), dtype=float)
+    pool  = np.zeros(len(years), dtype=float)
+    cum = 0.0
+    for i, y in enumerate(years):
+        d = float(delta_soc_CO2_year_ccer_strata(int(y)))  # tCO2/yr
+        delta[i] = d
+        cum += d
+        pool[i] = cum
+    return {"years": years, "delta_soc_CO2_per_yr": delta, "soc_CO2_pool": pool}
+
+def soc_time_series_project_penalized_from_baseline(years, baseline_soc,
+                                                    penalty_start_year=2042,
+                                                    penalty_factor=0.80):
+    years = np.asarray(list(years), dtype=int)
+    base_years = np.asarray(baseline_soc["years"], dtype=int)
+    base_delta = np.asarray(baseline_soc["delta_soc_CO2_per_yr"], dtype=float)
+    base_map = dict(zip(base_years.tolist(), base_delta.tolist()))
+
+    delta = np.zeros(len(years), dtype=float)
+    pool  = np.zeros(len(years), dtype=float)
+    cum = 0.0
+    for i, y in enumerate(years):
+        d = float(base_map.get(int(y), 0.0))
+        if int(y) >= int(penalty_start_year):
+            d *= float(penalty_factor)
+        delta[i] = d
+        cum += d
+        pool[i] = cum
+    return {"years": years, "delta_soc_CO2_per_yr": delta, "soc_CO2_pool": pool}
+
+# ---------- Total stock helper ----------
+def total_stock(sim, soc, years):
+    years = np.asarray(list(years), dtype=int)
+
+    agc  = np.asarray(sim.get("agc_CO2", np.zeros(len(years))), dtype=float)
+    bgc  = np.asarray(sim.get("bgc_CO2", np.zeros(len(years))), dtype=float)
+    live = np.asarray(sim.get("live_CO2", np.zeros(len(years))), dtype=float)
+    if np.allclose(live, 0.0):
+        live = agc + bgc
+
+    dom = np.asarray(sim.get("dom_CO2", np.zeros(len(years))), dtype=float)
+    if np.allclose(dom, 0.0):
+        dom = np.asarray(sim.get("cwd_CO2", np.zeros(len(years))), dtype=float) + \
+              np.asarray(sim.get("litter_CO2", np.zeros(len(years))), dtype=float)
+
+    hwp = np.asarray(sim.get("hwp_CO2", np.zeros(len(years))), dtype=float)
+    bc  = np.asarray(sim.get("bc_CO2",  np.zeros(len(years))), dtype=float)
+
+    soc_pool = np.asarray(soc.get("soc_CO2_pool", np.zeros(len(years))), dtype=float)
+
+    return live + dom + hwp + bc + soc_pool
+
+# ---------- Run + plot ----------
+years = np.arange(2012, 2093)
+
+sim_base = simulate_baseline(years)
+sim_proj = simulate_project(years)
+
+soc_base = soc_time_series_baseline_ccer(years)
+soc_proj = soc_time_series_project_penalized_from_baseline(
+    years, soc_base, penalty_start_year=2042, penalty_factor=0.80
+)
+
+base_total = total_stock(sim_base, soc_base, years)
+proj_total = total_stock(sim_proj, soc_proj, years)
+addl       = proj_total - base_total
+
+# Use Mt on y-axis for readability
+scale = 1e6
+
+fig, ax = plt.subplots(figsize=(11, 6))
+ax.plot(years, base_total/scale, label="Baseline total stock")
+ax.plot(years, proj_total/scale, label="Project total stock")
+ax.plot(years, addl/scale,       label="Additionality (Project - Baseline)")
+
+ax.set_title("Dapu IFM carbon stock and additionality (2012–2092)")
+ax.set_xlabel("Year")
+ax.set_ylabel("MtCO₂")
+ax.grid(True, alpha=0.25)
+ax.legend(loc="best")
+fig.tight_layout()
+
+fig.savefig("simple_3_trends_2012_2092.png", dpi=200, bbox_inches="tight")
+print("Saved: simple_3_trends_2012_2092.png")
+
+plt.show()
+
+# ============================================================
+# Compute baseline vs project total stock and issuable IFM credits (2042–2092)
+# ============================================================
+
+# ---- total stock helper ----
+def total_stock(sim, soc, years):
+    years = np.asarray(list(years), dtype=int)
+
+    agc  = np.asarray(sim.get("agc_CO2", np.zeros(len(years))), dtype=float)
+    bgc  = np.asarray(sim.get("bgc_CO2", np.zeros(len(years))), dtype=float)
+    live = np.asarray(sim.get("live_CO2", np.zeros(len(years))), dtype=float)
+    if np.allclose(live, 0.0):
+        live = agc + bgc
+
+    dom = np.asarray(sim.get("dom_CO2", np.zeros(len(years))), dtype=float)
+    if np.allclose(dom, 0.0):
+        dom = np.asarray(sim.get("cwd_CO2", np.zeros(len(years))), dtype=float) + \
+              np.asarray(sim.get("litter_CO2", np.zeros(len(years))), dtype=float)
+
+    hwp = np.asarray(sim.get("hwp_CO2", np.zeros(len(years))), dtype=float)
+    bc  = np.asarray(sim.get("bc_CO2",  np.zeros(len(years))), dtype=float)
+
+    soc_pool = np.asarray(soc.get("soc_CO2_pool", np.zeros(len(years))), dtype=float)
+
+    return live + dom + hwp + bc + soc_pool
+
+# ---- main run ----
+years = np.arange(2012, 2093, dtype=int)
+
+sim_base = simulate_baseline(years)
+sim_proj = simulate_project(years)
+
+soc_base = soc_time_series_baseline_ccer(years)
+soc_proj = soc_time_series_project_penalized_from_baseline(
+    years, soc_base, penalty_start_year=2042, penalty_factor=0.80
+)
+
+baseline_stock_CO2 = total_stock(sim_base, soc_base, years)
+project_stock_CO2  = total_stock(sim_proj, soc_proj, years)
+additionality_CO2  = project_stock_CO2 - baseline_stock_CO2
+
+# ---- issuable credits between 2042-2092 (proxy: positive Δ additionality) ----
+start_year, end_year = 2042, 2092
+m = (years >= start_year) & (years <= end_year)
+
+yrs_window = years[m]
+addl_window = additionality_CO2[m]
+
+issuable_CO2_per_yr = np.zeros_like(addl_window, dtype=float)
+
+for i in range(1, len(addl_window)):
+    prev = float(addl_window[i-1])
+    curr = float(addl_window[i])
+
+    # only allow issuance above the non-negative baseline
+    issuable_CO2_per_yr[i] = max(0.0, curr - max(prev, 0.0))
+
+cumulative_issuable_CO2 = float(np.sum(issuable_CO2_per_yr))  # tCO2 total
+
+results = {
+    "years": years,
+    "baseline_stock_CO2": baseline_stock_CO2,
+    "project_stock_CO2": project_stock_CO2,
+    "additionality_CO2": additionality_CO2,
+    "crediting_window_years": yrs_window,
+    "issuable_CO2_per_yr_2042_2092": issuable_CO2_per_yr,
+    "cumulative_issuable_CO2_2042_2092": cumulative_issuable_CO2,
+}
+
+print(f"Cumulative issuable IFM credits (tCO2) for {start_year}-{end_year}: {cumulative_issuable_CO2:,.0f}")
+
+# Return this dict in notebooks / scripts
+results
+
+# ============================================================
+# ECONOMIC ANALYSIS (2032–2092)
+#   - Gov + CCER + HWP + Biochar revenue
+#   - CCER issuance computed from additionality 
+#   - Histogram-style composition plots
+# ============================================================
+
+# ------------------------------------------------------------
+# Carbon & wood price parameters
+# ------------------------------------------------------------
+PRICE_CCER_RMB_PER_TCO2 = 80.0     # RMB / tCO2
+PRICE_HWP_RMB_PER_M3    = 600.0    # RMB / m3
+
+# ------------------------------------------------------------
+# GUANGDONG GOV COMPENSATION FOR FORESTS
+# ------------------------------------------------------------
+def gov_compensation_C(y, L=80.0, k=0.08):
+    y = float(y)
+
+    if y < 1999:
+        return 2.5
+
+    if 1999 <= y <= 2008:
+        return 2.5 + (1.5 / 9.0) * (y - 1999.0)
+
+    if 2008 <= y <= 2024:
+        return 4.0 + (43.0 / 16.0) * (y - 2008.0)
+
+    if 2024 <= y <= 2050:
+        denom = 1.0 - math.exp(-float(k) * (2050.0 - 2024.0))
+        if abs(denom) < 1e-12:
+            return 47.0 + (float(L) - 47.0) * ((y - 2024.0) / (2050.0 - 2024.0))
+        numer = 1.0 - math.exp(-float(k) * (y - 2024.0))
+        return 47.0 + (float(L) - 47.0) * (numer / denom)
+
+    return float(L)
+
+def gov_compensation_series(years, L=80.0, k=0.08):
+    years = np.asarray(list(years), dtype=float)
+    return np.array([gov_compensation_C(y, L=L, k=k) for y in years], dtype=float)
+
+# ------------------------------------------------------------
+# Biochar price curve (RMB / tCO2)
+# ------------------------------------------------------------
+def BC_price(y: int) -> float:
+    if y <= 2032: return 1008.0
+    if y <= 2040: return 1008.0 * (864.0/1008.0) ** ((y-2032)/(2040-2032))
+    if y <= 2050: return 864.0  * (720.0/864.0)  ** ((y-2040)/(2050-2040))
+    if y <= 2070: return 720.0  * (576.0/720.0)  ** ((y-2050)/(2070-2050))
+    if y <= 2092: return 576.0  * (504.0/576.0)  ** ((y-2070)/(2092-2070))
+    return 504.0
+
+def ccer_price(tco2: float) -> float:
+    return float(tco2) * float(PRICE_CCER_RMB_PER_TCO2)
+
+def hwp_price(volume_m3: float) -> float:
+    return float(volume_m3) * float(PRICE_HWP_RMB_PER_M3)
+
+# ------------------------------------------------------------
+# ✅ Conservative issuance from additionality stock
+#   Issue only for increases ABOVE ZERO:
+#     iss[t] = max(0, addl[t] - max(addl[t-1], 0))
+# ------------------------------------------------------------
+def issuable_from_additionality_above_zero(years_all, additionality_all, start_year=2042, end_year=2092):
+    years_all = np.asarray(years_all, dtype=int)
+    addl = np.asarray(additionality_all, dtype=float)
+    if len(addl) != len(years_all):
+        raise ValueError("additionality_CO2 must align 1:1 with years")
+
+    iss = np.zeros_like(addl, dtype=float)
+
+    for i in range(1, len(addl)):
+        y = int(years_all[i])
+        if y < int(start_year) or y > int(end_year):
+            continue
+        prev = float(addl[i-1])
+        curr = float(addl[i])
+        iss[i] = max(0.0, curr - max(prev, 0.0))
+
+    return iss
+
+# ------------------------------------------------------------
+# CCER tranche helpers
+# ------------------------------------------------------------
+def tranche_end_years(year_start=2032, year_end=2092, tranche_len=5):
+    first_end = int(year_start) + (int(tranche_len) - 1)
+    return list(range(first_end, int(year_end) + 1, int(tranche_len)))
+
+def ccer_revenue_schedule_postfact(years,
+                                  issuable_CO2_per_yr,
+                                  tranche_len=5,
+                                  year_start=2032,
+                                  year_end=2092):
+
+    years = np.asarray(list(years), dtype=int)
+    iss  = np.asarray(issuable_CO2_per_yr, dtype=float)
+    if len(iss) != len(years):
+        raise ValueError("issuable_CO2_per_yr must align 1:1 with years")
+
+    rev = np.zeros(len(years), dtype=float)
+    year_to_idx = {int(y): i for i, y in enumerate(years.tolist())}
+
+    ends = tranche_end_years(year_start, year_end, tranche_len=tranche_len)
+    tranches = []
+
+    for y_end in ends:
+        y0 = y_end - (tranche_len - 1)
+        m = (years >= y0) & (years <= y_end)
+        tco2 = float(np.sum(iss[m]))
+        rmb  = float(ccer_price(tco2))
+
+        idx = year_to_idx.get(int(y_end), None)
+        if idx is not None:
+            rev[idx] += rmb
+
+        tranches.append({"start": int(y0), "end": int(y_end), "tco2": tco2, "revenue_rmb": rmb})
+
+    return rev, tranches
+
+# ------------------------------------------------------------
+# Main revenue builder
+# ------------------------------------------------------------
+def build_revenue_2032_2092(results_dict,
+                            sim_project_dict,
+                            year_start=2032, year_end=2092,
+                            tranche_len=5,
+                            gov_L=80.0, gov_k=0.08):
+
+    years_all = np.asarray(results_dict["years"], dtype=int)
+
+    # robust CCER issuance from additionality
+    additionality_all = np.asarray(results_dict["additionality_CO2"], dtype=float)
+    issuable_full = issuable_from_additionality_above_zero(
+        years_all, additionality_all, start_year=2042, end_year=2092
+    )
+
+    m = (years_all >= int(year_start)) & (years_all <= int(year_end))
+    years = years_all[m]
+    issuable = issuable_full[m]
+
+    # Gov compensation (RMB/mu/yr * mu)
+    gov_per_mu = gov_compensation_series(years, L=gov_L, k=gov_k)
+    gov_revenue_rmb = gov_per_mu * float(TOTAL_AREA_MU)
+
+    # CCER post-fact tranches
+    ccer_revenue_rmb, tranche_table = ccer_revenue_schedule_postfact(
+        years, issuable,
+        tranche_len=tranche_len,
+        year_start=year_start,
+        year_end=year_end
+    )
+
+    # HWP + Biochar from project sim outputs
+    proj_years   = np.asarray(sim_project_dict["years"], dtype=int)
+    proj_hwp_vol = np.asarray(sim_project_dict.get("hwp_volume_m3", np.zeros(len(proj_years))), dtype=float)
+    proj_bc_prod = np.asarray(sim_project_dict.get("bc_produced_CO2", np.zeros(len(proj_years))), dtype=float)
+
+    proj_map_hwp = dict(zip(proj_years.tolist(), proj_hwp_vol.tolist()))
+    proj_map_bc  = dict(zip(proj_years.tolist(), proj_bc_prod.tolist()))
+
+    hwp_volume = np.array([float(proj_map_hwp.get(int(y), 0.0)) for y in years], dtype=float)
+    bc_prod    = np.array([float(proj_map_bc.get(int(y), 0.0))  for y in years], dtype=float)
+
+    hwp_revenue_rmb = np.array([hwp_price(v) for v in hwp_volume], dtype=float)
+
+    bc_price_vec = np.array([float(BC_price(int(y))) for y in years], dtype=float)
+    bc_revenue_rmb = bc_prod * bc_price_vec
+
+    total_revenue_rmb = gov_revenue_rmb + ccer_revenue_rmb + hwp_revenue_rmb + bc_revenue_rmb
+
+    return {
+        "years": years,
+        "gov_revenue_rmb": gov_revenue_rmb,
+        "ccer_revenue_rmb": ccer_revenue_rmb,
+        "hwp_revenue_rmb": hwp_revenue_rmb,
+        "bc_revenue_rmb": bc_revenue_rmb,
+        "total_revenue_rmb": total_revenue_rmb,
+        "issuable_tco2_per_yr": issuable,
+        "hwp_volume_m3_per_yr": hwp_volume,
+        "bc_produced_tco2_per_yr": bc_prod,
+        "tranches": tranche_table,
+    }
+
+# ------------------------------------------------------------
+# PLOTTING SECTION
+# ------------------------------------------------------------
+def plot_revenue_stacked_bars(rev, to_M_RMB=True, figsize=(12, 6)):
+    years = np.asarray(rev["years"], dtype=int)
+
+    gov  = np.asarray(rev["gov_revenue_rmb"], dtype=float)
+    ccer = np.asarray(rev["ccer_revenue_rmb"], dtype=float)
+    hwp  = np.asarray(rev["hwp_revenue_rmb"], dtype=float)
+    bc   = np.asarray(rev["bc_revenue_rmb"], dtype=float)
+
+    scale = 1e6 if to_M_RMB else 1.0
+    ylab  = "Million RMB" if to_M_RMB else "RMB"
+
+    fig, ax = plt.subplots(figsize=figsize)
+
+    # --- stacked bars ---
+    ax.bar(years, gov/scale, label="Gov compensation", color="#225ea8")
+    ax.bar(years, ccer/scale, bottom=gov/scale,
+           label="CCER (post-fact tranches)", color="#d35400")
+
+    bottom2 = (gov + ccer) / scale
+    ax.bar(years, hwp/scale, bottom=bottom2,
+           label="HWP revenue", color="#74c476")
+
+    bottom3 = (gov + ccer + hwp) / scale
+    ax.bar(years, bc/scale, bottom=bottom3,
+           label="Biochar revenue", color="#2f2f2f")
+
+    # --- formatting ---
+    ax.set_title("Revenue composition by year (2032–2092)")
+    ax.set_xlabel("Year")
+    ax.set_ylabel(ylab)
+    ax.legend(loc="upper left", frameon=False)
+    ax.grid(True, axis="y", alpha=0.25)
+
+    fig.tight_layout()
+    return fig, ax
+
+# ------------------------------------------------------------
+# CALLING CELL
+# ------------------------------------------------------------
+years = np.arange(2012, 2093, dtype=int)
+
+# Run carbon sims
+sim_base = simulate_baseline(years)
+sim_proj = simulate_project(years)
+
+# SOC
+soc_base = soc_time_series_baseline_ccer(years)
+soc_proj = soc_time_series_project_penalized_from_baseline(
+    years, soc_base, penalty_start_year=2042, penalty_factor=0.80
+)
+
+# Stocks + additionality
+baseline_stock_CO2 = total_stock(sim_base, soc_base, years)
+project_stock_CO2  = total_stock(sim_proj, soc_proj, years)
+additionality_CO2  = project_stock_CO2 - baseline_stock_CO2
+
+results = {
+    "years": years,
+    "baseline_stock_CO2": baseline_stock_CO2,
+    "project_stock_CO2": project_stock_CO2,
+    "additionality_CO2": additionality_CO2,
+}
+
+# Build revenue ✅
+rev = build_revenue_2032_2092(
+    results_dict=results,
+    sim_project_dict=sim_proj,
+    year_start=2032, year_end=2092,
+    tranche_len=5,
+    gov_L=80.0, gov_k=0.08
+)
+
+# Plot ✅
+fig, ax = plot_revenue_stacked_bars(rev, to_M_RMB=True)
+fig.savefig("revenue_stacked_bars_2032_2092.png", dpi=200, bbox_inches="tight")
+plt.show()
+
+import numpy as np
+
+def cumulative_revenue_summary(rev, start_year=2032, end_year=2092):
+    """
+    Computes cumulative revenue totals over the specified period.
+
+    Returns:
+      - total_cumulative_rmb
+      - dict of cumulative revenue by stream
+      - dict of percentage contribution by stream
+    """
+    years = np.asarray(rev["years"], dtype=int)
+    m = (years >= int(start_year)) & (years <= int(end_year))
+
+    gov  = np.asarray(rev["gov_revenue_rmb"], dtype=float)[m]
+    ccer = np.asarray(rev["ccer_revenue_rmb"], dtype=float)[m]
+    hwp  = np.asarray(rev["hwp_revenue_rmb"], dtype=float)[m]
+    bc   = np.asarray(rev["bc_revenue_rmb"], dtype=float)[m]
+
+    cum_gov  = float(np.sum(gov))
+    cum_ccer = float(np.sum(ccer))
+    cum_hwp  = float(np.sum(hwp))
+    cum_bc   = float(np.sum(bc))
+
+    total = cum_gov + cum_ccer + cum_hwp + cum_bc
+
+    by_stream = {
+        "Government compensation": cum_gov,
+        "CCER credits": cum_ccer,
+        "Harvested wood products (HWP)": cum_hwp,
+        "Biochar credits": cum_bc,
+    }
+
+    share_percent = {
+        k: (100.0 * v / total if total > 0 else 0.0)
+        for k, v in by_stream.items()
+    }
+
+    return {
+        "period": f"{start_year}–{end_year}",
+        "total_cumulative_rmb": total,
+        "by_stream_rmb": by_stream,
+        "by_stream_percent": share_percent,
+    }
+
+
+# ============================================================
+# Example usage
+# ============================================================
+
+years = np.arange(2012, 2093, dtype=int)
+
+# Carbon + additionality already computed earlier
+sim_base = simulate_baseline(years)
+sim_proj = simulate_project(years)
+
+soc_base = soc_time_series_baseline_ccer(years)
+soc_proj = soc_time_series_project_penalized_from_baseline(
+    years, soc_base, penalty_start_year=2042, penalty_factor=0.80
+)
+
+baseline_stock = total_stock(sim_base, soc_base, years)
+project_stock  = total_stock(sim_proj, soc_proj, years)
+additionality  = project_stock - baseline_stock
+
+results = {
+    "years": years,
+    "baseline_stock_CO2": baseline_stock,
+    "project_stock_CO2": project_stock,
+    "additionality_CO2": additionality,
+}
+
+# Build revenue streams
+rev = build_revenue_2032_2092(
+    results_dict=results,
+    sim_project_dict=sim_proj,
+    year_start=2032,
+    year_end=2092,
+    tranche_len=5,
+)
+
+# Compute cumulative revenue
+cum_rev = cumulative_revenue_summary(rev, start_year=2032, end_year=2092)
+
+# Pretty print
+print(f"\nCumulative project revenue ({cum_rev['period']}):")
+print(f"  TOTAL: {cum_rev['total_cumulative_rmb']:,.0f} RMB")
+
+print("\nBy revenue stream:")
+for k, v in cum_rev["by_stream_rmb"].items():
+    pct = cum_rev["by_stream_percent"][k]
+    print(f"  {k}: {v:,.0f} RMB  ({pct:.1f}%)")
